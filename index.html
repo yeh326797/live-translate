@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>即時翻譯字幕</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1d2026; --line: #2c3038;
+    --text: #eef0f3; --muted: #9098a5; --accent: #5aa9ff; --warn: #ffb454; --err: #ff6b6b;
+    --zh-size: 16px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+    height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 600; }
+  label { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  select, button { font: inherit; font-size: 14px; }
+  select {
+    background: var(--bg); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 8px;
+  }
+  button {
+    background: var(--bg); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 12px; cursor: pointer;
+  }
+  button:hover { border-color: var(--muted); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #061223; font-weight: 600; }
+  button.primary.on { background: var(--err); border-color: var(--err); color: #fff; }
+  .spacer { flex: 1; }
+  #status {
+    padding: 8px 16px; font-size: 13px; color: var(--muted);
+    border-bottom: 1px solid var(--line); min-height: 34px;
+  }
+  #status.warn { color: var(--warn); }
+  #status.err { color: var(--err); }
+  #status .dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--err); margin-right: 6px; animation: pulse 1.2s infinite;
+  }
+  #meter { display: inline-block; width: 60px; height: 6px; background: var(--line); border-radius: 3px; vertical-align: middle; margin-left: 8px; overflow: hidden; }
+  #meter i { display: block; height: 100%; width: 0; background: #4cd48a; transition: width .1s; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  main { flex: 1; overflow-y: auto; padding: 16px 20px 40px; }
+  .empty { color: var(--muted); max-width: 680px; line-height: 1.7; font-size: 15px; }
+  .empty ol { padding-left: 20px; }
+  .seg { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .seg .en { color: var(--muted); font-size: 15.6px; line-height: 1.45; }
+  .seg .zh { font-size: var(--zh-size); line-height: 1.45; margin-top: 2px; }
+  .seg .time { color: #5d6470; font-size: 11px; margin-right: 6px; }
+  .seg.live .en { color: #c7ccd4; }
+  .seg.live .zh { color: var(--accent); }
+  .hide-en .seg .en { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>即時翻譯字幕</h1>
+  <label>音訊來源
+    <select id="source">
+      <option value="tab">會議分頁的聲音（可戴耳機）</option>
+      <option value="mic">麥克風</option>
+    </select>
+  </label>
+  <label>辨識模型
+    <select id="model">
+      <option value="Xenova/whisper-base.en">標準（約 80MB）</option>
+      <option value="Xenova/whisper-tiny.en">快速（約 40MB，較不準）</option>
+    </select>
+  </label>
+  <label>字級 <input type="range" id="size" min="12" max="44" value="16"></label>
+  <label><input type="checkbox" id="showEn" checked> 顯示英文原文</label>
+  <span class="spacer"></span>
+  <button id="clear">清除</button>
+  <button id="export">下載逐字稿</button>
+  <button id="toggle" class="primary">開始</button>
+</header>
+<div id="status">按「開始」，選擇 Google Meet 的分頁並勾選「分享分頁音訊」。</div>
+<main id="out">
+  <div class="empty" id="empty">
+    <b>使用方式</b>
+    <ol>
+      <li>用 <b>Chrome 電腦版</b>開啟，先打開 Google Meet。</li>
+      <li>在這裡按「開始」→ 選 <b>Chrome 分頁</b> → 選 Meet 的分頁 → 勾選「<b>分享分頁音訊</b>」→ 分享。</li>
+      <li>你照常戴耳機聽會議，這裡會出現英文字幕和中文翻譯（大約晚 2～4 秒）。</li>
+      <li>第一次使用要下載語音辨識模型和翻譯模型，請等進度跑完。之後會存在瀏覽器裡，不用再下載。</li>
+      <li>這個網頁可以放在 Meet 旁邊的另一個視窗，不需要一直在最前面。</li>
+    </ol>
+    語音辨識（Whisper）和翻譯都在你的電腦上進行，會議的聲音不會上傳。
+  </div>
+</main>
+
+<!-- Whisper 語音辨識在背景執行緒跑，避免畫面卡頓 -->
+<script id="worker-src" type="text/plain">
+import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+env.allowLocalModels = false;
+let asr = null;
+
+self.onmessage = async (e) => {
+  const m = e.data;
+  if (m.type === 'load') {
+    try {
+      const device = m.webgpu ? 'webgpu' : 'wasm';
+      const dtype = m.webgpu ? { encoder_model: 'fp32', decoder_model_merged: 'q4' } : 'q8';
+      try {
+        asr = await pipeline('automatic-speech-recognition', m.model, {
+          device, dtype, progress_callback: (p) => self.postMessage({ type: 'progress', p }),
+        });
+      } catch (err) {
+        if (device !== 'webgpu') throw err;
+        asr = await pipeline('automatic-speech-recognition', m.model, {
+          device: 'wasm', dtype: 'q8', progress_callback: (p) => self.postMessage({ type: 'progress', p }),
+        });
+      }
+      // 先跑一次暖機，第一句才不會特別慢
+      await asr(new Float32Array(16000));
+      self.postMessage({ type: 'ready', device });
+    } catch (err) {
+      self.postMessage({ type: 'error', message: String(err && err.message || err) });
+    }
+  } else if (m.type === 'asr') {
+    try {
+      const out = await asr(m.audio);
+      self.postMessage({ type: 'result', id: m.id, final: m.final, text: out.text || '' });
+    } catch (err) {
+      self.postMessage({ type: 'result', id: m.id, final: m.final, text: '', error: String(err) });
+    }
+  }
+};
+</script>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const out = $('out'), statusEl = $('status'), toggleBtn = $('toggle');
+
+let running = false, translator = null, stream = null;
+let liveSeg = null, liveTimer = null, transcript = [];
+
+function setStatus(html, cls = '') { statusEl.className = cls; statusEl.innerHTML = html; }
+function timeNow() {
+  return new Date().toLocaleTimeString('zh-TW', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+/* ---------- 翻譯（Chrome 內建，在本機執行） ---------- */
+async function setupTranslator() {
+  if (!('Translator' in self)) return null;
+  for (const target of ['zh-Hant', 'zh']) {
+    try {
+      const opts = { sourceLanguage: 'en', targetLanguage: target };
+      if (await Translator.availability(opts) === 'unavailable') continue;
+      return await Translator.create({
+        ...opts,
+        monitor(m) {
+          m.addEventListener('downloadprogress', (e) =>
+            setStatus(`正在下載翻譯模型… ${Math.round(e.loaded * 100)}%`));
+        },
+      });
+    } catch (e) { console.warn('Translator', target, e); }
+  }
+  return null;
+}
+async function translate(text) {
+  if (!translator || !text.trim()) return '';
+  try { return await translator.translate(text); } catch (e) { console.warn(e); return ''; }
+}
+
+/* ---------- 字幕畫面 ---------- */
+function newSeg(live) {
+  $('empty')?.remove();
+  const el = document.createElement('div');
+  el.className = 'seg' + (live ? ' live' : '');
+  el.innerHTML = '<div class="en"></div><div class="zh"></div>';
+  out.appendChild(el);
+  return el;
+}
+function scrollDown() {
+  if (out.scrollHeight - out.scrollTop - out.clientHeight < 200) out.scrollTop = out.scrollHeight;
+}
+/* ---------- 文字整理：照停頓切聲音，照標點切句子 ----------
+   - 一段裡有好幾句 → 拆開，一句一行
+   - 一段結尾不像完整句子（講到一半停頓）→ 先不翻，等下一段接起來
+   - 最多等 PENDING_MAX_MS，沒有下文就照原樣翻 */
+const PENDING_MAX_MS = 3000, PENDING_MAX_CHARS = 300;
+let pendingText = '', pendingTimer = null;
+const sentenceSegmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
+// 結尾是這些字，多半是話還沒說完（Whisper 常在停頓處自己補句號）
+const DANGLING = /\b(and|but|so|or|because|to|the|a|an|of|that|with|for|in|on|at|from|if|when|which|who|whether|is|are|was|were|will|would|can|could|should|we|i|you|it|they|he|she|my|our|your|their|um|uh|like)$/i;
+
+function splitSentences(text) {
+  return [...sentenceSegmenter.segment(text)].map((x) => x.segment.trim()).filter(Boolean);
+}
+function isComplete(sentence) {
+  if (/(\.\.\.|…|[,;:\-–—])$/.test(sentence)) return false;
+  if (!/[.?!]["'”’)\]]*$/.test(sentence)) return false;
+  return !DANGLING.test(sentence.replace(/[.?!"'”’)\]]+$/, ''));
+}
+
+function handleFinal(text, forced) {
+  clearTimeout(pendingTimer);
+  const combined = [pendingText, text].filter(Boolean).join(' ');
+  pendingText = '';
+  if (liveSeg) { liveSeg.remove(); liveSeg = null; }
+  clearTimeout(liveTimer);
+  if (!combined) return;
+
+  const parts = splitSentences(combined);
+  let rest = '';
+  // 被 12 秒上限硬切的段落，結尾不一定是句子結束
+  if (parts.length && (forced || !isComplete(parts[parts.length - 1]))) rest = parts.pop();
+  if (rest && rest.length > PENDING_MAX_CHARS) { parts.push(rest); rest = ''; }
+  for (const p of parts) commitSentence(p);
+
+  if (rest) {
+    pendingText = rest.replace(/([^.])\.$/, '$1'); // 拿掉 Whisper 補的假句號，好跟下一段接起來
+    showInterim('');
+    schedulePendingFlush();
+  }
+}
+function schedulePendingFlush() {
+  pendingTimer = setTimeout(() => {
+    if (!pendingText) return;
+    if (running && inSpeech) return schedulePendingFlush(); // 對方還在講，繼續等
+    const t = pendingText; pendingText = '';
+    if (liveSeg) { liveSeg.remove(); liveSeg = null; }
+    commitSentence(t);
+  }, PENDING_MAX_MS);
+}
+
+function showInterim(text) {
+  const shown = [pendingText, text].filter(Boolean).join(' ');
+  if (!shown) return;
+  if (!liveSeg) liveSeg = newSeg(true);
+  liveSeg.querySelector('.en').textContent = shown + (text ? '' : ' …');
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(async () => {
+    const seg = liveSeg;
+    const zh = await translate(shown);
+    if (seg && seg === liveSeg && zh) seg.querySelector('.zh').textContent = zh;
+  }, 300);
+  scrollDown();
+}
+
+async function commitSentence(text) {
+  const seg = newSeg(false);
+  if (liveSeg) out.appendChild(liveSeg); // 預覽中的那行永遠放最下面
+  const t = timeNow();
+  const en = seg.querySelector('.en');
+  en.innerHTML = `<span class="time">${t}</span>`;
+  en.append(text);
+  const row = { t, en: text, zh: '' };
+  transcript.push(row);
+  scrollDown();
+  row.zh = await translate(text);
+  seg.querySelector('.zh').textContent = row.zh;
+}
+
+/* ---------- Whisper 背景執行緒 ---------- */
+let worker = null, workerReady = false, loadedModel = null;
+let busy = false, finalQueue = [], reqId = 0;
+const forcedById = new Map(); // 這一段是不是被長度上限硬切的
+
+function loadWhisper(model) {
+  return new Promise((resolve, reject) => {
+    if (worker && loadedModel === model && workerReady) return resolve();
+    if (worker) worker.terminate();
+    workerReady = false;
+    const blob = new Blob([$('worker-src').textContent], { type: 'text/javascript' });
+    worker = new Worker(URL.createObjectURL(blob), { type: 'module' });
+    const files = {};
+    worker.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'progress' && m.p.status === 'progress') {
+        files[m.p.file] = { loaded: m.p.loaded, total: m.p.total };
+        const v = Object.values(files);
+        const loaded = v.reduce((a, f) => a + f.loaded, 0), total = v.reduce((a, f) => a + f.total, 0);
+        setStatus(`正在下載語音辨識模型（只有第一次需要）… ${Math.round(loaded / 1e6)} / ${Math.round(total / 1e6)} MB`);
+      } else if (m.type === 'ready') {
+        workerReady = true; loadedModel = model;
+        console.log('[whisper] ready on', m.device);
+        worker.onmessage = onWorkerMessage;
+        resolve();
+      } else if (m.type === 'error') {
+        reject(new Error(m.message));
+      }
+    };
+    worker.onerror = (e) => reject(new Error(e.message || '語音模型載入失敗'));
+    worker.postMessage({ type: 'load', model, webgpu: !!navigator.gpu });
+  });
+}
+
+// Whisper 對安靜或音樂常會「腦補」出固定句子，過濾掉
+const JUNK = /^(\s*[\[\(（].*?[\]\)）]\s*)+$|^\s*(you|thank you\.?|thanks for watching!?|bye\.?)\s*$/i;
+function clean(text) {
+  text = text.replace(/\s+/g, ' ').trim();
+  return JUNK.test(text) ? '' : text;
+}
+
+function onWorkerMessage(e) {
+  const m = e.data;
+  if (m.type !== 'result') return;
+  busy = false;
+  if (m.error) console.warn('[whisper]', m.error);
+  const text = clean(m.text);
+  if (m.final) { handleFinal(text, forcedById.get(m.id)); forcedById.delete(m.id); }
+  else if (text && running) showInterim(text);
+  pump();
+}
+function pump() {
+  if (busy || !worker || !workerReady) return;
+  if (finalQueue.length) {
+    busy = true;
+    const item = finalQueue.shift();
+    forcedById.set(++reqId, item.forced);
+    worker.postMessage({ type: 'asr', id: reqId, final: true, audio: item.audio });
+  }
+}
+function requestInterim(audio) {
+  if (busy || finalQueue.length || !workerReady) return;
+  busy = true;
+  worker.postMessage({ type: 'asr', id: ++reqId, final: false, audio });
+}
+
+/* ---------- 擷取聲音並切成一句一句 ---------- */
+const RATE = 16000;
+let audioCtx = null, workletNode = null;
+let buf = [], bufLen = 0, inSpeech = false, silenceMs = 0, lastInterim = 0, preRoll = [];
+const SILENCE_END_MS = 700, MAX_SEG_S = 12, INTERIM_EVERY_MS = 1500;
+let noiseFloor = 0.003;
+
+function concat(chunks, len) {
+  const a = new Float32Array(len); let o = 0;
+  for (const c of chunks) { a.set(c, o); o += c.length; }
+  return a;
+}
+function flushSegment(forced = false) {
+  if (bufLen > RATE * 0.4) finalQueue.push({ audio: concat(buf, bufLen), forced });
+  else if (liveSeg && !pendingText) { liveSeg.remove(); liveSeg = null; }
+  else if (pendingText) showInterim('');
+  buf = []; bufLen = 0; inSpeech = false; silenceMs = 0;
+  pump();
+}
+function onAudioChunk(chunk) { // chunk: 16kHz, 約 100ms
+  let sum = 0; for (const v of chunk) sum += v * v;
+  const rms = Math.sqrt(sum / chunk.length);
+  $('meter').firstChild.style.width = Math.min(100, rms * 600) + '%';
+  if (!inSpeech) noiseFloor = noiseFloor * 0.95 + Math.min(rms, 0.05) * 0.05;
+  const loud = rms > Math.max(0.008, noiseFloor * 2.5);
+  const ms = (chunk.length / RATE) * 1000;
+
+  if (!inSpeech) {
+    preRoll.push(chunk); if (preRoll.length > 3) preRoll.shift();
+    if (loud) {
+      inSpeech = true; silenceMs = 0;
+      buf = preRoll.slice(); bufLen = buf.reduce((a, c) => a + c.length, 0); preRoll = [];
+    }
+    return;
+  }
+  buf.push(chunk); bufLen += chunk.length;
+  silenceMs = loud ? 0 : silenceMs + ms;
+  if (silenceMs >= SILENCE_END_MS) { flushSegment(false); return; }
+  if (bufLen >= RATE * MAX_SEG_S) { flushSegment(true); return; }
+  const now = performance.now();
+  if (bufLen > RATE * 1 && now - lastInterim > INTERIM_EVERY_MS) {
+    lastInterim = now;
+    requestInterim(concat(buf, bufLen));
+  }
+}
+
+const WORKLET = `
+class Cap extends AudioWorkletProcessor {
+  constructor(o) { super(); this.ratio = sampleRate / ${RATE}; this.pos = 0; this.out = []; }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    // 降頻到 16kHz（取平均）
+    for (let i = 0; i < ch.length; i++) {
+      this.acc = (this.acc || 0) + ch[i]; this.n = (this.n || 0) + 1;
+      this.pos += 1;
+      if (this.pos >= this.ratio) { this.out.push(this.acc / this.n); this.acc = 0; this.n = 0; this.pos -= this.ratio; }
+    }
+    if (this.out.length >= ${RATE / 10}) { this.port.postMessage(new Float32Array(this.out)); this.out = []; }
+    return true;
+  }
+}
+registerProcessor('cap', Cap);`;
+
+async function startCapture(mediaStream) {
+  audioCtx = new AudioContext();
+  await audioCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })));
+  const src = audioCtx.createMediaStreamSource(mediaStream);
+  workletNode = new AudioWorkletNode(audioCtx, 'cap');
+  workletNode.port.onmessage = (e) => { if (running) onAudioChunk(e.data); };
+  src.connect(workletNode);
+  // 不接到喇叭：分頁本身會照常播放聲音，這裡只負責「聽」
+}
+
+/* ---------- 開始 / 停止 ---------- */
+async function start() {
+  toggleBtn.disabled = true;
+  try {
+    if ($('source').value === 'tab') {
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+          selfBrowserSurface: 'exclude', preferCurrentTab: false,
+        });
+      } catch { setStatus('已取消選擇分頁。', 'warn'); return; }
+      if (!stream.getAudioTracks().length) {
+        stream.getTracks().forEach((t) => t.stop()); stream = null;
+        setStatus('沒有抓到聲音。分享時請選「Chrome 分頁」，並勾選「分享分頁音訊」。', 'err');
+        return;
+      }
+      stream.getVideoTracks().forEach((t) => t.stop());
+    } else {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (e) {
+        setStatus(e.name === 'NotFoundError'
+          ? '這台電腦沒有麥克風，請改用「會議分頁的聲音」。'
+          : '麥克風被擋住了：請檢查網址列左邊的 ⓘ 和 Mac 的「系統設定 → 隱私權與安全性 → 麥克風」。', 'err');
+        return;
+      }
+    }
+    stream.getAudioTracks()[0].addEventListener('ended', () => { if (running) stop(); });
+
+    if (!translator) translator = await setupTranslator();
+    await loadWhisper($('model').value);
+
+    running = true;
+    buf = []; bufLen = 0; inSpeech = false; preRoll = []; finalQueue = [];
+    await startCapture(stream);
+    toggleBtn.textContent = '停止';
+    toggleBtn.classList.add('on');
+    const src = $('source').value === 'tab' ? '會議分頁' : '麥克風';
+    setStatus(`<span class="dot"></span>正在聽（${src}）<span id="meter"><i></i></span>${translator ? '' : '　※ 這個瀏覽器沒有內建翻譯，只顯示英文'}`, translator ? '' : 'warn');
+  } catch (e) {
+    console.error(e);
+    setStatus('啟動失敗：' + e.message, 'err');
+    if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  } finally {
+    toggleBtn.disabled = false;
+  }
+}
+
+function stop() {
+  running = false;
+  if (inSpeech) flushSegment();
+  if (audioCtx) { audioCtx.close(); audioCtx = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  toggleBtn.textContent = '開始';
+  toggleBtn.classList.remove('on');
+  setStatus('已停止。');
+}
+
+/* ---------- 控制 ---------- */
+toggleBtn.onclick = () => (running ? stop() : start());
+$('source').onchange = () => { if (running) stop(); };
+$('model').onchange = () => { if (running) stop(); };
+$('size').oninput = (e) => document.documentElement.style.setProperty('--zh-size', e.target.value + 'px');
+$('showEn').onchange = (e) => document.body.classList.toggle('hide-en', !e.target.checked);
+$('clear').onclick = () => { out.innerHTML = ''; transcript = []; liveSeg = null; pendingText = ''; clearTimeout(pendingTimer); };
+$('export').onclick = () => {
+  if (!transcript.length) { setStatus('目前還沒有內容可以下載。', 'warn'); return; }
+  const txt = transcript.map((s) => `[${s.t}]\n${s.en}\n${s.zh}\n`).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([txt], { type: 'text/plain;charset=utf-8' }));
+  a.download = `會議逐字稿-${new Date().toISOString().slice(0, 10)}.txt`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+</script>
+</body>
+</html>
